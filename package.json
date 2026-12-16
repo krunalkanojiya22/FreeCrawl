@@ -27,6 +27,7 @@
     "build:desktop": "npm run build --workspace apps/desktop",
     "build:cli": "npm run build --workspace apps/cli",
     "build:mcp": "npm run build --workspace apps/mcp-server",
+    "build:api": "npm run build --workspace apps/api-server",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "lint": "eslint .",
     "format": "prettier --write \"**/*.{ts,tsx,js,json,md,css,html}\"",
@@ -34,6 +35,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "cli": "npm run start --workspace apps/cli --",
+    "api": "npm run start --workspace apps/api-server",
     "postinstall": "node scripts/install-playwright-browsers.mjs",
     "playwright:install": "node scripts/install-playwright-browsers.mjs --force"
   },

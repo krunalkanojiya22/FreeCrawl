@@ -368,6 +368,41 @@ By default the server reads `<userData>/projects/default.seoproject` (the same f
 
 </details>
 
+<details>
+<summary><b>🌐 REST API server (crawls over HTTP)</b></summary>
+
+<br />
+
+`apps/api-server` runs crawls as background jobs and serves the results as JSON or CSV. Each crawl gets its own `.seoproject` SQLite file. Details and every setting: [apps/api-server/README.md](apps/api-server/README.md).
+
+```bash
+npm run build
+FREECRAWL_API_KEY=change-me-to-a-long-secret npm run api      # listens on http://127.0.0.1:8787
+
+curl -X POST http://127.0.0.1:8787/v1/crawls \
+  -H "Authorization: Bearer change-me-to-a-long-secret" -H "Content-Type: application/json" \
+  -d '{"url": "https://example.com", "maxDepth": 3, "maxUrls": 200}'
+# → 202 {"id": "…", "status": "running", …}
+
+curl -H "Authorization: Bearer change-me-to-a-long-secret" http://127.0.0.1:8787/v1/crawls/<id>
+curl -H "Authorization: Bearer change-me-to-a-long-secret" http://127.0.0.1:8787/v1/crawls/<id>/issues
+curl -H "Authorization: Bearer change-me-to-a-long-secret" -o pages.csv http://127.0.0.1:8787/v1/crawls/<id>/export/pages.csv
+```
+
+| Method | Path | What it does |
+| :--- | :--- | :--- |
+| `POST` | `/v1/crawls` | Start a crawl; answers `202` with the job at once (`429` when the queue is full) |
+| `GET` | `/v1/crawls` / `/v1/crawls/:id` | List crawls / one crawl's status, progress and summary |
+| `POST` | `/v1/crawls/:id/stop` | Stop a running crawl (results kept) or cancel a queued one |
+| `DELETE` | `/v1/crawls/:id` | Delete a finished crawl and its file |
+| `GET` | `/v1/crawls/:id/pages` | Crawled pages with their SEO fields, paged and filterable |
+| `GET` | `/v1/crawls/:id/links` | Internal or external links, paged |
+| `GET` | `/v1/crawls/:id/issues` | SEO issues, most serious first, with advice |
+| `GET` | `/v1/crawls/:id/export/pages.csv` · `/export/links.csv` | CSV downloads |
+| `GET` | `/health` | Liveness check (no key needed) |
+
+</details>
+
 <br />
 
 ---
@@ -434,7 +469,8 @@ FreeCrawl-SEO-Tool/
 ├── 📂 apps/
 │   ├── 🪟 desktop/                   # Electron app (main + preload + renderer)
 │   ├── ⌨  cli/                       # headless Node CLI
-│   └── 🤖 mcp-server/                # MCP server for AI agents
+│   ├── 🤖 mcp-server/                # MCP server for AI agents
+│   └── 🌐 api-server/                # REST API server (crawls as HTTP jobs)
 └── 📂 packages/
     ├── 🔗 shared-types/              # IPC + domain types
     ├── 💾 db/                        # ProjectDb (node:sqlite) + migrations
@@ -451,6 +487,8 @@ graph LR
   C --> E[cli]
   B --> F[mcp-server]
   C --> F
+  B --> G[api-server]
+  C --> G
 ```
 
 <br />
