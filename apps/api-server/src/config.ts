@@ -24,9 +24,28 @@ export interface ApiServerConfig {
   maxConcurrencyLimit: number;
   /** Upper bound a client may ask for as `maxRps`. */
   maxRpsLimit: number;
+  /**
+   * Let crawls reach private, loopback and other non-public addresses.
+   * Off by default: every crawl connection goes through the network guard.
+   */
+  allowPrivateNetworks: boolean;
+  /** Hosts (`host` or `host:port`) the guard lets through even if private. */
+  allowedHosts: string[];
+  /** Requests each API key may make per minute; 0 = no limit. */
+  rateLimitPerMinute: number;
+  /** Crawls each API key may start per hour; 0 = no limit. */
+  crawlLimitPerHour: number;
 }
 
 export class ConfigError extends Error {}
+
+function bool(env: NodeJS.ProcessEnv, name: string): boolean {
+  const raw = env[name]?.trim().toLowerCase();
+  if (raw === undefined || raw === '' || raw === '0' || raw === 'false' || raw === 'no')
+    return false;
+  if (raw === '1' || raw === 'true' || raw === 'yes') return true;
+  throw new ConfigError(`${name} must be true or false (got "${env[name]}").`);
+}
 
 function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number): number {
   const raw = env[name];
@@ -67,5 +86,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiServerConfi
     defaultMaxUrls,
     maxConcurrencyLimit: int(env, 'FREECRAWL_API_MAX_CONCURRENCY_LIMIT', 20, 1),
     maxRpsLimit: int(env, 'FREECRAWL_API_MAX_RPS_LIMIT', 20, 1),
+    allowPrivateNetworks: bool(env, 'FREECRAWL_API_ALLOW_PRIVATE_NETWORKS'),
+    allowedHosts: (env.FREECRAWL_API_ALLOWED_HOSTS ?? '')
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter((h) => h.length > 0),
+    rateLimitPerMinute: int(env, 'FREECRAWL_API_RATE_LIMIT_PER_MINUTE', 120, 0),
+    crawlLimitPerHour: int(env, 'FREECRAWL_API_CRAWL_LIMIT_PER_HOUR', 30, 0),
   };
 }

@@ -83,6 +83,10 @@ export class JobManager {
     dataDir: string,
     private readonly maxConcurrent: number,
     private readonly maxQueued: number,
+    private readonly opts: {
+      /** Network guard proxy every crawl connects through (see network-guard.ts). */
+      guardProxyUrl?: string;
+    } = {},
   ) {
     this.crawlDir = join(dataDir, 'crawls');
     this.indexPath = join(dataDir, 'jobs.json');
@@ -229,7 +233,10 @@ export class JobManager {
     try {
       db = new ProjectDb(job.dbPath);
       job.db = db;
-      const crawler = new Crawler(toCrawlConfig(job.request), db);
+      const crawler = new Crawler(
+        toCrawlConfig(job.request, { guardProxyUrl: this.opts.guardProxyUrl }),
+        db,
+      );
       job.crawler = crawler;
       crawler.on('progress', (p: CrawlProgress) => {
         job.progress = toProgress(p);

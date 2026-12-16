@@ -17,13 +17,15 @@
  *   GET    /health                           liveness (no key needed)
  *
  * Settings come from FREECRAWL_API_* environment variables (see config.ts
- * and the README).
+ * and the README). Crawls cannot reach private or internal addresses
+ * (see network-guard.ts), and each API key has a request limit.
  */
 import { ConfigError, loadConfig } from './config.js';
 import { JobManager } from './jobs.js';
+import { HostPolicy, startGuardProxy, type GuardProxy } from './network-guard.js';
 import { createApiServer } from './server.js';
 
-function main(): void {
+async function main(): Promise<void> {
   let config;
   try {
     config = loadConfig();
@@ -35,8 +37,25 @@ function main(): void {
     throw err;
   }
 
-  const jobs = new JobManager(config.dataDir, config.maxConcurrentCrawls, config.maxQueuedCrawls);
-  const server = createApiServer(config, jobs);
+  // Every crawl connection goes through the network guard, which refuses
+  // private and reserved addresses, unless the operator turned it off.
+  let guard: GuardProxy | null = null;
+  let hostPolicy: HostPolicy | null = null;
+  if (config.allowPrivateNetworks) {
+    console.warn(
+      '[api-server] FREECRAWL_API_ALLOW_PRIVATE_NETWORKS is on: crawls can reach internal addresses.',
+    );
+  } else {
+    hostPolicy = new HostPolicy(config.allowedHosts);
+    guard = await startGuardProxy(hostPolicy, (target, reason) =>
+      console.warn(`[api-server] blocked a crawl connection to ${target}: ${reason}`),
+    );
+  }
+
+  const jobs = new JobManager(config.dataDir, config.maxConcurrentCrawls, config.maxQueuedCrawls, {
+    guardProxyUrl: guard?.url,
+  });
+  const server = createApiServer(config, jobs, { hostPolicy });
   server.listen(config.port, config.host, () => {
     const addr = server.address();
     const port = typeof addr === 'object' && addr ? addr.port : config.port;
@@ -51,10 +70,13 @@ function main(): void {
     closing = true;
     console.log(`[api-server] ${signal} received — stopping crawls and saving…`);
     server.close();
-    void jobs.shutdown().finally(() => process.exit(0));
+    void jobs
+      .shutdown()
+      .then(() => guard?.close())
+      .finally(() => process.exit(0));
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-main();
+void main();

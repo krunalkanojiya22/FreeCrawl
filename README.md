@@ -401,6 +401,8 @@ curl -H "Authorization: Bearer change-me-to-a-long-secret" -o pages.csv http://1
 | `GET` | `/v1/crawls/:id/export/pages.csv` · `/export/links.csv` | CSV downloads |
 | `GET` | `/health` | Liveness check (no key needed) |
 
+Crawls cannot reach private or internal addresses, even through a redirect or a DNS name, unless you list a host in `FREECRAWL_API_ALLOWED_HOSTS`. Each key may make 120 requests a minute and start 30 crawls an hour by default (`FREECRAWL_API_RATE_LIMIT_PER_MINUTE`, `FREECRAWL_API_CRAWL_LIMIT_PER_HOUR`).
+
 </details>
 
 <br />

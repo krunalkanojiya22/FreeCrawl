@@ -11,6 +11,8 @@ import { resolveUrlCategory, type ProjectDb } from '@freecrawl/db';
 import type { ApiServerConfig } from './config.js';
 import { parseCrawlRequest, RequestError } from './crawl-request.js';
 import { JobLimitError, JobNotFoundError, JobStateError, type JobManager } from './jobs.js';
+import { BlockedAddressError, type HostPolicy } from './network-guard.js';
+import { RateLimiter } from './rate-limit.js';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const LINK_COLUMNS = [
@@ -44,6 +46,8 @@ interface Ctx {
   res: ServerResponse;
   url: URL;
   params: string[];
+  /** Which API key made the request (its position in the key list). */
+  keyId: string;
 }
 interface Route {
   method: string;
@@ -57,17 +61,51 @@ interface Route {
  * an API key. Crawls run in the background (see JobManager); clients start
  * one, poll its status, then read pages, links and issues as JSON or CSV.
  */
-export function createApiServer(config: ApiServerConfig, jobs: JobManager): Server {
+export function createApiServer(
+  config: ApiServerConfig,
+  jobs: JobManager,
+  opts: {
+    /** Checks start URLs up front so a private address gets a clear 400.
+     *  The network guard enforces the same rule on every connection. */
+    hostPolicy?: HostPolicy | null;
+    /** Clock for the rate limits (tests). */
+    now?: () => number;
+  } = {},
+): Server {
   const keyDigests = config.apiKeys.map(digest);
+  const requestLimit = new RateLimiter(config.rateLimitPerMinute, 60_000, opts.now);
+  const crawlLimit = new RateLimiter(config.crawlLimitPerHour, 3_600_000, opts.now);
 
   const routes: Route[] = [
     route('GET', /^\/health$/, false, async ({ res }) => {
       sendJson(res, 200, { ok: true });
     }),
 
-    route('POST', /^\/v1\/crawls$/, true, async ({ req, res }) => {
+    route('POST', /^\/v1\/crawls$/, true, async ({ req, res, keyId }) => {
       const body = await readJson(req);
       const request = parseCrawlRequest(body, config);
+      if (opts.hostPolicy) {
+        const target = new URL(request.url);
+        const port = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
+        try {
+          await opts.hostPolicy.resolve(target.hostname, port);
+        } catch (err) {
+          if (err instanceof BlockedAddressError) {
+            throw new HttpError(400, 'blocked_address', err.message, 'url');
+          }
+          // A name that does not resolve now is left to the crawl, which
+          // reports it as failed; the guard still checks it if it does.
+        }
+      }
+      const allowance = crawlLimit.take(keyId);
+      if (!allowance.ok) {
+        res.setHeader('Retry-After', String(allowance.retryAfterSec));
+        throw new HttpError(
+          429,
+          'crawl_limit_exceeded',
+          `This API key may start ${config.crawlLimitPerHour} crawls per hour. Try again in ${allowance.retryAfterSec} s.`,
+        );
+      }
       const job = jobs.create(request);
       res.setHeader('Location', `/v1/crawls/${job.id}`);
       sendJson(res, 202, job);
@@ -223,9 +261,23 @@ export function createApiServer(config: ApiServerConfig, jobs: JobManager): Serv
       if (!m) continue;
       pathMatched = true;
       if (r.method !== req.method) continue;
-      if (r.auth && !authorized(req)) {
+      const keyId = r.auth ? authorizedKey(req) : '';
+      if (keyId === null) {
         res.setHeader('WWW-Authenticate', 'Bearer');
         throw new HttpError(401, 'unauthorized', 'A valid API key is required.');
+      }
+      if (r.auth && requestLimit.enabled) {
+        const allowance = requestLimit.take(keyId);
+        res.setHeader('X-RateLimit-Limit', String(requestLimit.limit));
+        res.setHeader('X-RateLimit-Remaining', String(allowance.remaining));
+        if (!allowance.ok) {
+          res.setHeader('Retry-After', String(allowance.retryAfterSec));
+          throw new HttpError(
+            429,
+            'rate_limited',
+            `This API key may make ${requestLimit.limit} requests per minute. Try again in ${allowance.retryAfterSec} s.`,
+          );
+        }
       }
       let params: string[];
       try {
@@ -233,7 +285,7 @@ export function createApiServer(config: ApiServerConfig, jobs: JobManager): Serv
       } catch {
         throw new HttpError(400, 'invalid_request', 'The address is not valid.');
       }
-      await r.handler({ req, res, url, params });
+      await r.handler({ req, res, url, params, keyId });
       return;
     }
     if (pathMatched)
@@ -241,16 +293,21 @@ export function createApiServer(config: ApiServerConfig, jobs: JobManager): Serv
     throw new HttpError(404, 'not_found', 'No such endpoint.');
   }
 
-  function authorized(req: IncomingMessage): boolean {
+  /** The id of the request's API key, or null when it has none that is valid. */
+  function authorizedKey(req: IncomingMessage): string | null {
     const header = req.headers.authorization;
     const bearer = header?.startsWith('Bearer ') ? header.slice(7).trim() : undefined;
     const raw = req.headers['x-api-key'];
-    const key = bearer ?? (typeof raw === 'string' ? raw.trim() : undefined);
-    if (!key) return false;
+    const key = bearer || (typeof raw === 'string' ? raw.trim() : undefined);
+    if (!key) return null;
     // Compare fixed-length digests so the check takes the same time
     // whatever the key's length or how much of it matches.
     const d = digest(key);
-    return keyDigests.some((k) => timingSafeEqual(k, d));
+    let match: string | null = null;
+    keyDigests.forEach((k, i) => {
+      if (timingSafeEqual(k, d)) match = `key-${i}`;
+    });
+    return match;
   }
 }
 

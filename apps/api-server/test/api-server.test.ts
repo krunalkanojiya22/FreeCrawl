@@ -1,16 +1,19 @@
 /**
  * End-to-end tests: a real API server crawling a small local site served
- * from this process, so no request leaves the machine.
+ * from this process, so no request leaves the machine. The network guard
+ * is on, with the test site allowed by host and port; a second local
+ * server stands in for an internal service that crawls must not reach.
  */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { JobManager, type JobView } from '../src/jobs.js';
+import { HostPolicy, startGuardProxy, type GuardProxy } from '../src/network-guard.js';
 import { createApiServer } from '../src/server.js';
+import { callApi, listen, type Answer, type Json } from './helpers.js';
 
 // The crawler routes through HTTP(S)_PROXY when set; the fixture site is
 // on 127.0.0.1, so talk to it directly.
@@ -19,8 +22,6 @@ for (const name of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'A
 }
 
 // Response bodies are checked field by field; a loose type keeps that short.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type Json = any;
 
 const KEY = 'test-key-0123456789abcdef';
 const AUTH = { Authorization: `Bearer ${KEY}` };
@@ -41,6 +42,18 @@ const PAGES: Record<string, { status: number; body: string; delayMs?: number }> 
   },
   '/slow': { status: 200, body: page('A slow page', '<a href="/">Home</a>'), delayMs: 3000 },
 };
+// Filled in once the internal server has a port.
+const ATTACK_PAGES: Record<string, (internal: string) => { status: number; body: string; location?: string }> = {
+  '/attack': (internal) => ({
+    status: 200,
+    body: page(
+      'Links to an internal service',
+      `<a href="${internal}/secret-link">Internal</a> <a href="/attack-redirect">Redirect</a> ` +
+        `<a href="http://localhost:${new URL(internal).port}/secret-localhost">Localhost</a>`,
+    ),
+  }),
+  '/attack-redirect': (internal) => ({ status: 302, body: '', location: `${internal}/secret-redirect` }),
+};
 
 function page(title: string, links: string): string {
   return `<!doctype html><html lang="en"><head><title>${title}</title><meta name="description" content="${title} description text"></head><body><h1>${title}</h1><p>${links}</p></body></html>`;
@@ -48,38 +61,19 @@ function page(title: string, links: string): string {
 
 let site: Server;
 let siteUrl: string;
+let internal: Server;
+let internalUrl: string;
+const internalHits: string[] = [];
+let deadUrl: string;
+let guard: GuardProxy;
 let api: Server;
 let apiUrl: string;
 let jobs: JobManager;
 let dataDir: string;
 
-async function listen(server: Server): Promise<string> {
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-}
 
-async function call(
-  method: string,
-  path: string,
-  opts: { body?: unknown; headers?: Record<string, string> } = {},
-): Promise<{ status: number; json: Json; text: string; headers: Headers }> {
-  const res = await fetch(apiUrl + path, {
-    method,
-    headers: {
-      ...AUTH,
-      ...(opts.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-      ...opts.headers,
-    },
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  });
-  const text = await res.text();
-  let json: unknown = null;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    /* CSV and empty bodies */
-  }
-  return { status: res.status, json, text, headers: res.headers };
+function call(method: string, path: string, opts: { body?: unknown; headers?: Record<string, string> } = {}): Promise<Answer> {
+  return callApi(apiUrl, method, path, { ...opts, headers: { ...AUTH, ...opts.headers } });
 }
 
 async function waitFor(id: string, done: (j: JobView) => boolean, timeoutMs = 30_000): Promise<JobView> {
@@ -93,8 +87,29 @@ async function waitFor(id: string, done: (j: JobView) => boolean, timeoutMs = 30
 }
 
 beforeAll(async () => {
+  internal = createServer((req, res) => {
+    internalHits.push(req.url ?? '');
+    res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html><title>Secret</title></html>');
+  });
+  internalUrl = await listen(internal);
+
+  const closed = createServer();
+  deadUrl = await listen(closed);
+  await new Promise((r) => closed.close(r));
+
   site = createServer((req, res) => {
-    const p = PAGES[new URL(req.url ?? '/', 'http://x').pathname];
+    const path = new URL(req.url ?? '/', 'http://x').pathname;
+    const attack = ATTACK_PAGES[path]?.(internalUrl);
+    if (attack) {
+      res
+        .writeHead(attack.status, {
+          'Content-Type': 'text/html; charset=utf-8',
+          ...(attack.location ? { Location: attack.location } : {}),
+        })
+        .end(attack.body);
+      return;
+    }
+    const p = PAGES[path];
     const send = (): void => {
       if (!p) {
         res.writeHead(404, { 'Content-Type': 'text/html' }).end('<html><body>Not found</body></html>');
@@ -113,9 +128,18 @@ beforeAll(async () => {
     FREECRAWL_API_DATA_DIR: dataDir,
     FREECRAWL_API_MAX_CONCURRENT_CRAWLS: '1',
     FREECRAWL_API_MAX_QUEUED_CRAWLS: '1',
+    // The test site and the closed port are on 127.0.0.1, which the guard
+    // refuses; allow exactly those two ports, not the internal server's.
+    FREECRAWL_API_ALLOWED_HOSTS: `${new URL(siteUrl).host},${new URL(deadUrl).host}`,
+    FREECRAWL_API_RATE_LIMIT_PER_MINUTE: '0',
+    FREECRAWL_API_CRAWL_LIMIT_PER_HOUR: '0',
   });
-  jobs = new JobManager(config.dataDir, config.maxConcurrentCrawls, config.maxQueuedCrawls);
-  api = createApiServer(config, jobs);
+  const hostPolicy = new HostPolicy(config.allowedHosts);
+  guard = await startGuardProxy(hostPolicy);
+  jobs = new JobManager(config.dataDir, config.maxConcurrentCrawls, config.maxQueuedCrawls, {
+    guardProxyUrl: guard.url,
+  });
+  api = createApiServer(config, jobs, { hostPolicy });
   apiUrl = await listen(api);
 });
 
@@ -123,14 +147,16 @@ afterAll(async () => {
   await jobs?.shutdown();
   await new Promise((r) => api?.close(r));
   await new Promise((r) => site?.close(r));
+  await new Promise((r) => internal?.close(r));
+  await guard?.close();
   rmSync(dataDir, { recursive: true, force: true });
 });
 
 describe('auth and validation', () => {
   it('answers /health without a key', async () => {
-    const res = await fetch(`${apiUrl}/health`);
+    const res = await call('GET', '/health', { headers: { Authorization: '' } });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true });
+    expect(res.json).toEqual({ ok: true });
   });
 
   it('refuses requests without a valid key', async () => {
@@ -288,15 +314,48 @@ describe('the crawl limit', () => {
   });
 
   it('marks a crawl whose site does not answer as failed', async () => {
-    // A port that was free a moment ago refuses connections.
-    const closed = createServer();
-    const deadUrl = await listen(closed);
-    await new Promise((r) => closed.close(r));
-
+    // deadUrl is a port that was free a moment ago, so it refuses connections.
     const res = await call('POST', '/v1/crawls', { body: { url: `${deadUrl}/` } });
     const job = await waitFor(res.json.id, (j) => j.status !== 'queued' && j.status !== 'running', 60_000);
     expect(job.status).toBe('failed');
     expect(job.error).toEqual(expect.any(String));
     expect(job.progress?.crawled).toBe(0);
   }, 70_000);
+});
+
+describe('the network guard', () => {
+  it('refuses a start URL on a private or internal address', async () => {
+    for (const url of [
+      `${internalUrl}/`,
+      `http://localhost:${new URL(internalUrl).port}/`,
+      'http://169.254.169.254/latest/meta-data/',
+      'http://10.0.0.1/',
+      'http://[::1]/',
+      'http://[::ffff:127.0.0.1]/',
+    ]) {
+      const res = await call('POST', '/v1/crawls', { body: { url } });
+      expect(res.status, url).toBe(400);
+      expect(res.json.error).toMatchObject({ code: 'blocked_address', field: 'url' });
+    }
+  });
+
+  it('stops a crawl from reaching an internal service through links or redirects', async () => {
+    await jobs.idle();
+    const before = guard.blockedCount;
+    const res = await call('POST', '/v1/crawls', {
+      body: { url: `${siteUrl}/attack`, crawlExternal: true, respectRobotsTxt: false, maxDepth: 3 },
+    });
+    expect(res.status).toBe(202);
+    const job = await waitFor(res.json.id, (j) => j.status !== 'queued' && j.status !== 'running');
+    expect(job.status).toBe('completed');
+
+    // The internal server was never contacted, and the guard says why.
+    expect(internalHits).toEqual([]);
+    expect(guard.blockedCount).toBeGreaterThan(before);
+
+    // The crawl still lists the links, as pages it could not fetch.
+    const pages = await call('GET', `/v1/crawls/${job.id}/pages?limit=100`);
+    const urls = pages.json.pages.map((p: Json) => p.url);
+    expect(urls).toContain(`${siteUrl}/attack`);
+  });
 });

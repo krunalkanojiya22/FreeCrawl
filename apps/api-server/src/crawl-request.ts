@@ -160,8 +160,17 @@ export function parseCrawlRequest(body: unknown, limits: ApiServerConfig): Crawl
  * request's values on top. Things a shared server should not do on a
  * client's behalf stay off — JS rendering (needs a local browser), page
  * body snapshots beyond the default, proxies, logins and webhooks.
+ * With `guardProxyUrl`, the crawl's connections all go through the
+ * network guard (see network-guard.ts).
  */
-export function toCrawlConfig(req: CrawlRequest): CrawlConfig {
+export function toCrawlConfig(
+  req: CrawlRequest,
+  opts: {
+    /** The network guard's proxy; every crawl connection goes through it. */
+    guardProxyUrl?: string;
+  } = {},
+): CrawlConfig {
+  const guarded = Boolean(opts.guardProxyUrl);
   return {
     ...DEFAULT_CRAWL_CONFIG,
     mode: 'spider',
@@ -181,7 +190,10 @@ export function toCrawlConfig(req: CrawlRequest): CrawlConfig {
     proxyProfiles: [],
     proxyProfileActive: '',
     webhookUrl: '',
-    proxyUrl: '',
+    proxyUrl: opts.guardProxyUrl ?? '',
+    // The certificate probe opens its own TLS connections outside the
+    // proxy, so it would get past the network guard.
+    ...(guarded ? { probeTlsCerts: false } : {}),
     // A server has nobody to press Resume, so when a site stops answering
     // its remaining pages are marked failed and the crawl finishes,
     // instead of pausing and holding a crawl slot forever.
