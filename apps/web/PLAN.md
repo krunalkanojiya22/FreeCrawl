@@ -4,7 +4,7 @@
 
 Every desktop feature works in `apps/web`, backed by `apps/api-server`.
 
-- Single user on their own computer, server bound to `127.0.0.1`. **To be confirmed.** A hosted multi-user version needs accounts, per-user data and a security review, and is not covered here.
+- Single user on their own computer, server bound to `127.0.0.1`. Confirmed: a personal project. A hosted multi-user version needs accounts, per-user data and a security review, and is not covered here.
 - The desktop app keeps working and nothing is removed.
 - The existing `/v1/crawls` API and its tests keep behaving as they do now. New features sit behind a "local mode" setting, off by default.
 
