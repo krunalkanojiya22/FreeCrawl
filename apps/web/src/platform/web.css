@@ -1,0 +1,13 @@
+/* The desktop app has a native menu bar; here it takes a row above the UI. */
+.web-shell {
+  display: flex;
+  height: 100vh;
+  flex-direction: column;
+}
+.web-app {
+  min-height: 0;
+  flex: 1;
+}
+.web-app > .h-screen {
+  height: 100%;
+}

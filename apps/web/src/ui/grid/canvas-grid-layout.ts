@@ -1,0 +1,205 @@
+/**
+ * Geometry of the canvas-drawn URL grid — pure functions, no DOM.
+ *
+ * The body of the grid is one `<canvas>` painted from scroll offsets, so
+ * everything the DOM used to do for free (which cell is under the mouse,
+ * which rows are on screen, where a column starts) is arithmetic here.
+ * Keeping it out of the component makes it testable in Node.
+ */
+
+export interface GridColumnLayout {
+  /** Column id — the same id the header cells and width prefs use. */
+  id: string;
+  /**
+   * Left edge in content coordinates (from the left edge of the whole
+   * table, row-number column included). For a pinned column this is also
+   * its viewport x, since the pinned strip never scrolls.
+   */
+  x: number;
+  width: number;
+  pinned: boolean;
+}
+
+export interface GridLayout {
+  rowNumWidth: number;
+  columns: GridColumnLayout[];
+  /** How many leading columns are pinned. */
+  pinnedCount: number;
+  /** Width of the frozen strip — row-number column plus every pinned column. */
+  pinnedWidth: number;
+  /** Full content width — what the scroll container has to be able to scroll. */
+  totalWidth: number;
+}
+
+/**
+ * Lay the columns out left to right. Pinned columns are always the first
+ * `pinnedCount` of `columns` (the caller orders them that way), so their
+ * offsets double as fixed viewport positions.
+ */
+export function buildGridLayout(
+  columns: readonly { id: string; width: number }[],
+  rowNumWidth: number,
+  pinnedCount: number,
+): GridLayout {
+  const out: GridColumnLayout[] = [];
+  let x = rowNumWidth;
+  for (let i = 0; i < columns.length; i++) {
+    const c = columns[i]!;
+    out.push({ id: c.id, x, width: c.width, pinned: i < pinnedCount });
+    x += c.width;
+  }
+  const pinnedWidth =
+    rowNumWidth + out.slice(0, pinnedCount).reduce((n, c) => n + c.width, 0);
+  return { rowNumWidth, columns: out, pinnedCount, pinnedWidth, totalWidth: x };
+}
+
+/** What sits under a viewport point. */
+export type GridHit =
+  /** Outside every row (below the last one, or above the first). */
+  | { kind: 'none' }
+  /** The row-number cell of `rowIndex`. */
+  | { kind: 'rownum'; rowIndex: number }
+  /** A data cell. */
+  | { kind: 'cell'; rowIndex: number; colIdx: number }
+  /** The empty space to the right of the last column, on `rowIndex`. */
+  | { kind: 'filler'; rowIndex: number };
+
+/**
+ * Resolve a point inside the canvas (`vx`, `vy` — relative to the
+ * canvas's top-left corner) to a row and column.
+ *
+ * The pinned strip is checked first and in viewport coordinates, because
+ * it paints over whatever scrolled underneath it; only past its right
+ * edge does the scroll offset apply.
+ */
+export function hitTest(
+  layout: GridLayout,
+  vx: number,
+  vy: number,
+  scrollLeft: number,
+  scrollTop: number,
+  rowHeight: number,
+  total: number,
+): GridHit {
+  if (vy < 0 || vx < 0) return { kind: 'none' };
+  const rowIndex = Math.floor((vy + scrollTop) / rowHeight);
+  if (rowIndex < 0 || rowIndex >= total) return { kind: 'none' };
+  if (vx < layout.rowNumWidth) return { kind: 'rownum', rowIndex };
+  const cols = layout.columns;
+  if (vx < layout.pinnedWidth) {
+    for (let i = 0; i < layout.pinnedCount; i++) {
+      const c = cols[i]!;
+      if (vx >= c.x && vx < c.x + c.width) return { kind: 'cell', rowIndex, colIdx: i };
+    }
+    return { kind: 'filler', rowIndex };
+  }
+  const cx = vx + scrollLeft;
+  // Binary search over the unpinned columns — they are contiguous and
+  // ascending in x.
+  let lo = layout.pinnedCount;
+  let hi = cols.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const c = cols[mid]!;
+    if (cx < c.x) hi = mid - 1;
+    else if (cx >= c.x + c.width) lo = mid + 1;
+    else {
+      // A scrolled column that has slid under the pinned strip is not
+      // visible there, but the strip already claimed that x range above.
+      return { kind: 'cell', rowIndex, colIdx: mid };
+    }
+  }
+  return { kind: 'filler', rowIndex };
+}
+
+/**
+ * Rows to paint and to keep loaded for a viewport: what is on screen plus
+ * `overscan` rows either side, clamped to the table. `end` is inclusive;
+ * an empty table yields `end < start`.
+ */
+export function visibleRowRange(
+  scrollTop: number,
+  viewportHeight: number,
+  rowHeight: number,
+  total: number,
+  overscan: number,
+): { start: number; end: number } {
+  if (total <= 0 || viewportHeight <= 0) return { start: 0, end: -1 };
+  const first = Math.floor(scrollTop / rowHeight);
+  const last = Math.ceil((scrollTop + viewportHeight) / rowHeight) - 1;
+  return {
+    start: Math.max(0, first - overscan),
+    end: Math.min(total - 1, Math.max(first, last) + overscan),
+  };
+}
+
+/**
+ * The unpinned columns whose painted span intersects the viewport —
+ * `end` inclusive, `end < start` when none does. Pinned columns are
+ * always painted and are not part of the answer.
+ */
+export function visibleColumnRange(
+  layout: GridLayout,
+  scrollLeft: number,
+  viewportWidth: number,
+): { start: number; end: number } {
+  const cols = layout.columns;
+  // The scrolled region starts where the pinned strip ends; anything
+  // that has slid under the strip is hidden.
+  const left = layout.pinnedWidth + scrollLeft;
+  const right = viewportWidth + scrollLeft;
+  let start = layout.pinnedCount;
+  while (start < cols.length && cols[start]!.x + cols[start]!.width <= left) start++;
+  let end = start;
+  while (end < cols.length && cols[end]!.x < right) end++;
+  return { start, end: end - 1 };
+}
+
+/**
+ * Truncate `text` to fit `maxWidth`, the way CSS `text-overflow: ellipsis`
+ * does. `measure` returns the painted width of a string; it is called
+ * O(log n) times for a string that does not fit and once for one that does.
+ */
+export function fitText(
+  measure: (s: string) => number,
+  text: string,
+  maxWidth: number,
+  ellipsis = '…',
+): string {
+  if (text === '' || maxWidth <= 0) return '';
+  if (measure(text) <= maxWidth) return text;
+  const ellW = measure(ellipsis);
+  if (ellW > maxWidth) return '';
+  // Widest prefix whose width + ellipsis fits. Prefix width grows with
+  // length, so a binary search on the cut point is sound.
+  let lo = 0;
+  let hi = text.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (measure(text.slice(0, mid)) + ellW <= maxWidth) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo === 0 ? ellipsis : text.slice(0, lo) + ellipsis;
+}
+
+/**
+ * Memoised text measurement keyed by font and string. Cells repeat the
+ * same short strings thousands of times (status codes, content types,
+ * "Indexable"), so hits dominate; the cache is dropped wholesale once it
+ * grows past `limit` entries rather than tracking recency.
+ */
+export function createMeasureCache(
+  rawMeasure: (font: string, s: string) => number,
+  limit = 20_000,
+): (font: string, s: string) => number {
+  let cache = new Map<string, number>();
+  return (font, s) => {
+    const key = `${font}\0${s}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    if (cache.size >= limit) cache = new Map();
+    const w = rawMeasure(font, s);
+    cache.set(key, w);
+    return w;
+  };
+}

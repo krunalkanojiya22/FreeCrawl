@@ -29,6 +29,8 @@ The server refuses to start without an API key.
 | `FREECRAWL_API_ALLOWED_HOSTS`          | empty                  | Internal hosts crawls may reach anyway, comma-separated, as `host` or `host:port` (for example `intranet.local,10.0.0.5:8080`). |
 | `FREECRAWL_API_ALLOW_PRIVATE_NETWORKS` | `false`                | `true` turns the network guard off, so crawls may reach any address. Only for a server that can reach nothing private.          |
 
+`FREECRAWL_API_LOCAL_MODE=true` is for one person on their own computer (the web app): it turns both rate limits off and raises the page limit to 1,000,000. The server then only accepts a loopback host.
+
 Finished crawls survive a restart. Crawls that were running or queued when the server stopped come back as `interrupted`. On `SIGINT` / `SIGTERM` the server stops running crawls and saves what they fetched.
 
 ## Calling it

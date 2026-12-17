@@ -129,3 +129,18 @@ describe('limits on the API', () => {
     await jobs.idle();
   });
 });
+
+describe('local mode', () => {
+  const env = { FREECRAWL_API_KEY: 'k'.repeat(32), FREECRAWL_API_LOCAL_MODE: 'true' };
+
+  it('turns the rate limits off and raises the page limit', () => {
+    const config = loadConfig(env);
+    expect(config.rateLimitPerMinute).toBe(0);
+    expect(config.crawlLimitPerHour).toBe(0);
+    expect(config.maxUrlsLimit).toBe(1_000_000);
+  });
+
+  it('refuses to listen beyond this computer', () => {
+    expect(() => loadConfig({ ...env, FREECRAWL_API_HOST: '0.0.0.0' })).toThrow(/loopback/);
+  });
+});

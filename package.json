@@ -36,6 +36,7 @@
     "test:watch": "vitest",
     "cli": "npm run start --workspace apps/cli --",
     "api": "npm run start --workspace apps/api-server",
+    "web": "node apps/web/scripts/dev.mjs",
     "postinstall": "node scripts/install-playwright-browsers.mjs",
     "playwright:install": "node scripts/install-playwright-browsers.mjs --force"
   },

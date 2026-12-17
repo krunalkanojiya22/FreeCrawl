@@ -72,11 +72,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiServerConfi
     throw new ConfigError('Each API key must be at least 16 characters long.');
   }
 
-  const maxUrlsLimit = int(env, 'FREECRAWL_API_MAX_URLS_LIMIT', 10_000, 1);
+  // Local mode is for one person on their own computer (the web app): no
+  // request limits and a much higher page limit. Loopback only.
+  const local = bool(env, 'FREECRAWL_API_LOCAL_MODE');
+  const host = env.FREECRAWL_API_HOST?.trim() || '127.0.0.1';
+  if (local && !['127.0.0.1', '::1', 'localhost'].includes(host)) {
+    throw new ConfigError('FREECRAWL_API_LOCAL_MODE only works on a loopback address.');
+  }
+
+  const maxUrlsLimit = int(env, 'FREECRAWL_API_MAX_URLS_LIMIT', local ? 1_000_000 : 10_000, 1);
   const defaultMaxUrls = Math.min(int(env, 'FREECRAWL_API_DEFAULT_MAX_URLS', 500, 1), maxUrlsLimit);
 
   return {
-    host: env.FREECRAWL_API_HOST?.trim() || '127.0.0.1',
+    host,
     port: int(env, 'FREECRAWL_API_PORT', 8787, 0),
     apiKeys,
     dataDir: resolve(env.FREECRAWL_API_DATA_DIR?.trim() || './freecrawl-api-data'),
@@ -91,7 +99,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiServerConfi
       .split(',')
       .map((h) => h.trim().toLowerCase())
       .filter((h) => h.length > 0),
-    rateLimitPerMinute: int(env, 'FREECRAWL_API_RATE_LIMIT_PER_MINUTE', 120, 0),
-    crawlLimitPerHour: int(env, 'FREECRAWL_API_CRAWL_LIMIT_PER_HOUR', 30, 0),
+    rateLimitPerMinute: int(env, 'FREECRAWL_API_RATE_LIMIT_PER_MINUTE', local ? 0 : 120, 0),
+    crawlLimitPerHour: int(env, 'FREECRAWL_API_CRAWL_LIMIT_PER_HOUR', local ? 0 : 30, 0),
   };
 }
